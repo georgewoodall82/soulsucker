@@ -1521,6 +1521,7 @@ mod tests {
             disc_total: 1,
             release_mbid: "",
             release_group_mbid: "",
+            genre: "Alternative Rock",
             recording_mbid: "",
             track_mbid: "",
             cover: None,
@@ -1560,6 +1561,7 @@ mod tests {
             Some("0.500000")
         );
         assert_eq!(get(&items, "TITLE").as_deref(), Some("Song"));
+        assert_eq!(get(&items, "GENRE").as_deref(), Some("Alternative Rock"));
         // RFC 7845: no ReplayGain *gain* fields in Opus.
         assert!(get(&items, "REPLAYGAIN_TRACK_GAIN").is_none());
         assert!(get(&items, "REPLAYGAIN_ALBUM_GAIN").is_none());
@@ -1617,6 +1619,7 @@ mod tests {
                 disc_total: 1,
                 release_mbid: "",
                 release_group_mbid: "",
+                genre: "",
                 recording_mbid: "",
                 track_mbid: "",
                 cover: None,

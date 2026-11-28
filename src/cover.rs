@@ -18,6 +18,9 @@ use image::{DynamicImage, ImageEncoder, ImageReader};
 pub const FOLDER_COVER_NAME: &str = "cover.jpg";
 /// Edge length of the longest side, in pixels.
 pub const FOLDER_COVER_SIZE: u32 = 500;
+/// Longest side of a cover embedded in the audio files when the source art
+/// is too large to embed as it is (see `audio::MAX_EMBEDDED_PICTURE_BYTES`).
+pub const EMBEDDED_COVER_SIZE: u32 = 1000;
 const JPEG_QUALITY: u8 = 90;
 /// Refuse absurd images instead of allocating gigabytes for them.
 const MAX_SOURCE_PIXELS: u64 = 100_000_000;
@@ -28,6 +31,17 @@ const MAX_SOURCE_PIXELS: u64 = 100_000_000;
 /// non-square image keeps its aspect ratio (no stretching, no cropping) and
 /// fits inside the box.
 pub fn folder_jpeg(data: &[u8]) -> Result<Vec<u8>> {
+    scaled_jpeg(data, FOLDER_COVER_SIZE, true)
+}
+
+/// Shrink oversized art for embedding: a JPEG that fits 1000x1000. Smaller
+/// images are only re-encoded, never enlarged. Some sources carry 4000 px
+/// PNGs of 15 MB and more, which no tag reader copes with.
+pub fn embedded_jpeg(data: &[u8]) -> Result<Vec<u8>> {
+    scaled_jpeg(data, EMBEDDED_COVER_SIZE, false)
+}
+
+fn scaled_jpeg(data: &[u8], size: u32, enlarge: bool) -> Result<Vec<u8>> {
     let reader = ImageReader::new(std::io::Cursor::new(data))
         .with_guessed_format()
         .context("could not identify the cover image")?;
@@ -42,14 +56,15 @@ pub fn folder_jpeg(data: &[u8]) -> Result<Vec<u8>> {
         .context("could not identify the cover image")?
         .decode()
         .context("could not decode the cover image")?;
-    encode_jpeg(&fit(image))
+    encode_jpeg(&fit(image, size, enlarge))
 }
 
-fn fit(image: DynamicImage) -> DynamicImage {
-    if image.width() == FOLDER_COVER_SIZE && image.height() == FOLDER_COVER_SIZE {
+fn fit(image: DynamicImage, size: u32, enlarge: bool) -> DynamicImage {
+    let (width, height) = (image.width(), image.height());
+    if (width == size && height == size) || (!enlarge && width <= size && height <= size) {
         return image;
     }
-    image.resize(FOLDER_COVER_SIZE, FOLDER_COVER_SIZE, FilterType::Lanczos3)
+    image.resize(size, size, FilterType::Lanczos3)
 }
 
 fn encode_jpeg(image: &DynamicImage) -> Result<Vec<u8>> {
@@ -135,6 +150,14 @@ mod tests {
         assert_eq!(&jpeg[..3], b"\xff\xd8\xff");
         let image = decoded(&jpeg);
         assert_eq!((image.width(), image.height()), (500, 500));
+    }
+
+    #[test]
+    fn embedded_art_is_shrunk_to_1000_but_never_enlarged() {
+        let big = decoded(&embedded_jpeg(&png(2400, 2000)).unwrap());
+        assert_eq!((big.width(), big.height()), (1000, 833));
+        let small = decoded(&embedded_jpeg(&png(600, 600)).unwrap());
+        assert_eq!((small.width(), small.height()), (600, 600));
     }
 
     #[test]

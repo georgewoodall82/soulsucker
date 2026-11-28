@@ -500,7 +500,7 @@ pub(crate) fn album_root(path: &str) -> &str {
     &path[..length.saturating_sub(1)]
 }
 
-fn allowed_duration_drift(expected: f64, tolerance: f64) -> f64 {
+pub(crate) fn allowed_duration_drift(expected: f64, tolerance: f64) -> f64 {
     ((expected * 0.1).max(tolerance * 5.0)).clamp(15.0, 60.0)
 }
 

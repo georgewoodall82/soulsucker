@@ -58,7 +58,11 @@ duration/fingerprint verification, and automatic retries:
   album on MusicBrainz for one with the same tracklist whose lengths fit that
   peer's files. If one fits, it becomes the release: the same file is checked
   again without being downloaded twice, and tracks are tagged with that
-  pressing's IDs. Only when no pressing fits is another source tried.
+  pressing's IDs. When no pressing fits but AcoustID still identifies the
+  recording (a slightly different edit or master, within the matcher's length
+  drift), the file is kept instead of downloading every other source only to
+  reject each on the same length check. Without an AcoustID key a
+  length-mismatched file is still rejected and the next source is tried.
 - **Resilient transfers.** Per-attempt staging folders, queue/stall
   watchdogs, next-source fallback, and last-resort passes with more patience.
 - **Actual verification.** Finished files are checked against the
@@ -66,7 +70,11 @@ duration/fingerprint verification, and automatic retries:
   fingerprint via AcoustID.
 - **Automatic, consistent tags.** Every downloaded file is tagged
   automatically from the chosen MusicBrainz release — canonical
-  album/artist/title/date, track/disc numbers, MusicBrainz IDs, and cover art
+  album/artist/title, the date the album first came out (the earliest release in
+  its MusicBrainz release group, so a remaster is not tagged with its reissue
+  year), genre (the top three community-voted MusicBrainz
+  genres, for example `Alternative Rock; Art Rock`), track/disc numbers,
+  MusicBrainz IDs, and cover art
   from the iTunes Search API (with the Cover Art Archive as a fallback).
   Existing tags from the peer are replaced, so every album in your library has
   consistent metadata. An optional **disc-prefixed track numbers** setting
@@ -224,7 +232,10 @@ soulsucker --no-fingerprint
 1. MusicBrainz returns matching **albums, EPs, live albums, live EPs, singles**
    and other release groups, ranked with exact matches and studio albums first.
 2. You pick one. soulsucker looks up its pressings and shows the recommended
-   release — remastered pressings first, then official standard editions — with
+   release — the pressing whose tracklist matches most of the album's other
+   official releases (so a 4-track promo or a version with a renamed track
+   such as "(reshoot)" is not chosen), remastered ones first, then official
+   standard editions — with
    **Continue** selected by default, or **Choose another release** to browse
    every pressing. Continue loads the full audio tracklist, including
    multi-disc releases and skipping DVD/Blu-ray mediums. Video-only releases
@@ -272,12 +283,16 @@ soulsucker --no-fingerprint
    with that peer's measured and reported track lengths (same discs,
    positions and titles; every known length within the length tolerance). A
    fitting pressing replaces the selected release — expected lengths,
-   MusicBrainz IDs and release date — and the held file is verified again;
+   recording/track and release IDs — and the held file is verified again;
    tracks already saved are retagged. An album switches pressing at most
    twice. If MusicBrainz cannot be reached, the lookup does not give up: it
    retries about once a second until MusicBrainz answers, and every attempt
    appears in the activity log (the held track shows "checking pressings"
-   meanwhile; cancelling it stops the retries).
+   meanwhile; cancelling it stops the retries). If no pressing fits but the
+   AcoustID fingerprint positively identifies the expected recording and the
+   length is within the matcher's allowed drift (at least 15 s, 10% of the
+   track, at most 60 s), the file is kept and verified again with the length
+   check waived. The same applies to a file from any other source.
    A wrong version, a stall, a queue timeout or a rejected transfer moves on
    to the next-best source (for a track from the chosen full-album peer, the
    other peers' copies of that track). If every source fails, the list is retried in
@@ -289,8 +304,10 @@ soulsucker --no-fingerprint
    is applied to all of them (in the same encode as any conversion), or, in
    ReplayGain mode, written to the tags.
 10. Accepted files are renamed, then retagged from the chosen MusicBrainz
-    release: title, track artist, album artist, album, release date,
-    track/disc numbers, and MusicBrainz IDs. Cover art is fetched from the
+    release: title, track artist, album artist, album, original release
+    date (the release group's first release, not the chosen pressing's),
+    genre (up to three MusicBrainz genres joined with `; `; left as the source's
+    genre when MusicBrainz has none), track/disc numbers, and MusicBrainz IDs. Cover art is fetched from the
     iTunes Search API first, with the Cover Art Archive as a fallback.
     Embedded art from the source is replaced, so a file cannot keep a cover
     from a different edition. If **disc-prefixed track numbers** is enabled,

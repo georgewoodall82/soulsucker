@@ -4,12 +4,20 @@ use std::fs::File;
 use std::io::Cursor;
 use std::path::Path;
 
+use crate::cover;
 use anyhow::{Context, Result, anyhow};
 use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
 use lofty::ogg::OpusFile;
 use lofty::picture::{Picture, PictureType};
 use lofty::tag::{Accessor, ItemKey, Tag, TagType};
+
+/// Largest picture embedded as it is. A bigger one is shrunk to a JPEG first.
+///
+/// lofty refuses to read a file whose comment header exceeds 16 MiB, and Ogg
+/// (Opus) stores pictures base64-encoded, so a 16 MB source PNG made every
+/// later tag write on the file fail ("tags not written").
+const MAX_EMBEDDED_PICTURE_BYTES: usize = 2 * 1024 * 1024;
 
 pub fn duration_secs(path: &Path) -> Result<f64> {
     let tagged = lofty::read_from_path(path)
@@ -101,6 +109,8 @@ pub struct TrackTags<'a> {
     pub album_artist: &'a str,
     pub album: &'a str,
     pub date: Option<&'a str>,
+    /// `GENRE` value (genres joined with `; `). Empty leaves the tag alone.
+    pub genre: &'a str,
     pub track: u32,
     pub track_total: u32,
     pub disc: u32,
@@ -144,6 +154,9 @@ pub fn write_tags(path: &Path, tags: &TrackTags<'_>) -> Result<()> {
     }
     if let Some(date) = tags.date.and_then(non_empty) {
         tag.insert_text(ItemKey::RecordingDate, date.to_string());
+    }
+    if let Some(genre) = non_empty(tags.genre) {
+        tag.set_genre(genre.to_string());
     }
     insert_id(tag, ItemKey::MusicBrainzReleaseId, tags.release_mbid);
     insert_id(
@@ -244,14 +257,24 @@ fn write_opus_gain(path: &Path, gain: &ReplayGain) -> Result<()> {
 /// keeps the source cover until canonical tags (and a better cover, when
 /// available) are written.
 pub fn copy_pictures(from: &Path, to: &Path) -> Result<()> {
-    let source = tagged_file(from)?;
+    // Source art is only a stopgap until the canonical cover is written, so a
+    // source whose tags cannot be read (an enormous embedded picture, say)
+    // just loses it instead of failing the conversion.
+    let Ok(source) = tagged_file(from) else {
+        return Ok(());
+    };
     let Some(source_tag) = source.primary_tag() else {
         return Ok(());
     };
-    if source_tag.pictures().is_empty() {
+    let pictures: Vec<Picture> = source_tag
+        .pictures()
+        .iter()
+        .cloned()
+        .filter_map(|picture| bounded_picture(picture, MAX_EMBEDDED_PICTURE_BYTES))
+        .collect();
+    if pictures.is_empty() {
         return Ok(());
     }
-    let pictures = source_tag.pictures().to_vec();
     let mut target = tagged_file(to)?;
     let tag = editable_tag(&mut target)?;
     for picture in pictures {
@@ -329,7 +352,24 @@ fn picture_from_bytes(data: &[u8]) -> Option<Picture> {
     let mut picture = Picture::from_reader(&mut reader).ok()?;
     picture.set_pic_type(PictureType::CoverFront);
     picture.set_description(Some("Front cover".to_string()));
-    Some(picture)
+    bounded_picture(picture, MAX_EMBEDDED_PICTURE_BYTES)
+}
+
+/// `picture` itself when it is at most `max_bytes`, else a JPEG scaled down to
+/// fit [`cover::EMBEDDED_COVER_SIZE`]. `None` when an oversized picture cannot
+/// be decoded, so it is left out instead of breaking the file.
+fn bounded_picture(picture: Picture, max_bytes: usize) -> Option<Picture> {
+    if picture.data().len() <= max_bytes {
+        return Some(picture);
+    }
+    let jpeg = cover::embedded_jpeg(picture.data()).ok()?;
+    if jpeg.len() > MAX_EMBEDDED_PICTURE_BYTES {
+        return None;
+    }
+    let mut smaller = Picture::from_reader(&mut Cursor::new(jpeg)).ok()?;
+    smaller.set_pic_type(picture.pic_type());
+    smaller.set_description(picture.description().map(str::to_string));
+    Some(smaller)
 }
 
 #[cfg(test)]
@@ -380,6 +420,7 @@ mod tests {
             disc_total: 9,
             release_mbid: "wrong-release",
             release_group_mbid: "wrong-group",
+            genre: "Wrong Genre",
             recording_mbid: "wrong-recording",
             track_mbid: "wrong-track",
             cover: Some(b"\x89PNG\r\n\x1a\nold-art"),
@@ -401,6 +442,7 @@ mod tests {
             disc_total: 2,
             release_mbid: "release-id",
             release_group_mbid: "group-id",
+            genre: "Alternative Rock",
             recording_mbid: "recording-id",
             track_mbid: "track-id",
             cover: Some(cover),
@@ -411,6 +453,7 @@ mod tests {
         let tagged = lofty::read_from_path(&path).unwrap();
         let tag = tagged.primary_tag().unwrap();
         assert_eq!(tag.title().as_deref(), Some("Song"));
+        assert_eq!(tag.genre().as_deref(), Some("Alternative Rock"));
         assert_eq!(tag.artist().as_deref(), Some("Track Artist"));
         assert_eq!(tag.album().as_deref(), Some("Album"));
         assert_eq!(tag.track(), Some(3));
@@ -469,6 +512,7 @@ mod tests {
             disc_total: 2,
             release_mbid: "release-id",
             release_group_mbid: "group-id",
+            genre: "Alternative Rock",
             recording_mbid: "recording-id",
             track_mbid: "track-id",
             cover: Some(cover),
@@ -480,6 +524,7 @@ mod tests {
         let tag = tagged.primary_tag().unwrap();
         assert_eq!(tag.title().as_deref(), Some("Song"));
         assert_eq!(tag.artist().as_deref(), Some("Track Artist"));
+        assert_eq!(tag.genre().as_deref(), Some("Alternative Rock"));
         assert_eq!(tag.album().as_deref(), Some("Album"));
         assert_eq!(tag.track(), Some(3));
         assert_eq!(tag.track_total(), Some(10));
@@ -498,5 +543,80 @@ mod tests {
         assert_eq!(tag.pictures()[0].data(), cover);
         assert!(duration_secs(&path).unwrap() > 0.5);
         let _ = fs::remove_file(path);
+    }
+
+    /// A noisy PNG: big in bytes because it hardly compresses.
+    fn noisy_png(side: u32) -> Vec<u8> {
+        let mut state = 0x2545_f491_u32;
+        let pixels: Vec<u8> = (0..side * side * 3)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state >> 24) as u8
+            })
+            .collect();
+        let image = image::RgbImage::from_raw(side, side, pixels).unwrap();
+        let mut out = Cursor::new(Vec::new());
+        image.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn oversized_pictures_are_shrunk_before_embedding() {
+        let png = noisy_png(1200);
+        assert!(png.len() > 200_000);
+        let picture = Picture::from_reader(&mut Cursor::new(png.clone())).unwrap();
+
+        // Within the limit: embedded untouched.
+        let kept = bounded_picture(picture.clone(), png.len()).unwrap();
+        assert!(kept.data() == png.as_slice());
+
+        // Over the limit: a smaller JPEG that fits 1000x1000.
+        let shrunk = bounded_picture(picture, 200_000).unwrap();
+        assert!(shrunk.data().len() < png.len());
+        assert_eq!(shrunk.mime_type(), Some(&lofty::picture::MimeType::Jpeg));
+        let decoded = image::load_from_memory(shrunk.data()).unwrap();
+        assert!(decoded.width() <= 1000 && decoded.height() <= 1000);
+        assert_eq!(decoded.width(), 1000);
+    }
+
+    #[test]
+    fn undecodable_oversized_pictures_are_left_out() {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.resize(5_000, 7);
+        let picture = Picture::from_reader(&mut Cursor::new(data)).unwrap();
+        assert!(bounded_picture(picture, 1_000).is_none());
+    }
+
+    #[test]
+    fn copied_source_art_is_bounded_and_unreadable_sources_are_skipped() {
+        let from = test_path("copy-from");
+        let to = test_path("copy-to");
+        fs::write(&from, include_bytes!("../tests/fixtures/silence.flac")).unwrap();
+        fs::write(&to, include_bytes!("../tests/fixtures/silence.flac")).unwrap();
+        let png = noisy_png(1100);
+        let mut source = tagged_file(&from).unwrap();
+        let picture = Picture::from_reader(&mut Cursor::new(png.clone())).unwrap();
+        editable_tag(&mut source).unwrap().push_picture(picture);
+        save(source, &from).unwrap();
+
+        copy_pictures(&from, &to).unwrap();
+        let copied = lofty::read_from_path(&to).unwrap();
+        let pictures = copied.primary_tag().unwrap().pictures();
+        assert_eq!(pictures.len(), 1);
+        // About 3.6 MB of noise, over the cap: copied as a smaller JPEG.
+        assert!(png.len() > MAX_EMBEDDED_PICTURE_BYTES);
+        assert!(pictures[0].data().len() < MAX_EMBEDDED_PICTURE_BYTES);
+        assert_eq!(
+            pictures[0].mime_type(),
+            Some(&lofty::picture::MimeType::Jpeg)
+        );
+
+        // A source that cannot be read costs the art, not the conversion.
+        let missing = test_path("copy-missing");
+        copy_pictures(&missing, &to).unwrap();
+        let _ = fs::remove_file(from);
+        let _ = fs::remove_file(to);
     }
 }

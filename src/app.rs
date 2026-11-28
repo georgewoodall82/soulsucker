@@ -2210,9 +2210,11 @@ impl App {
             job_id,
             artist: release.artist.clone(),
             album: release.title.clone(),
-            date: release.date.clone(),
+            release_type: release.primary_type.clone(),
+            date: release.tag_date(),
             release_mbid: release.mbid.clone(),
             release_group_mbid: release.release_group_mbid.clone(),
+            genre: release.genre_tag(),
             album_dir: album_dir.clone(),
             loose_files: release.is_single() || release.title.trim().is_empty(),
             tracks: planned.iter().map(|track| track.meta.clone()).collect(),
@@ -3164,6 +3166,7 @@ mod tests {
             primary_type: "Album".into(),
             secondary_types: Vec::new(),
             formats: vec!["CD".into()],
+            tracklist: Vec::new(),
             score: 0,
         }
     }
@@ -3299,9 +3302,11 @@ mod tests {
         crate::musicbrainz::ReleaseInfo {
             mbid: "release".into(),
             release_group_mbid: "group".into(),
+            genres: Vec::new(),
             title: "Album".into(),
             artist: "Artist".into(),
             date: "2020".into(),
+            first_release_date: String::new(),
             country: "GB".into(),
             status: "Official".into(),
             disambiguation: String::new(),

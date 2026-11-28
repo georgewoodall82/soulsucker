@@ -1,6 +1,6 @@
 //! MusicBrainz search, release fetching and standard-edition ranking.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,14 @@ const REQUEST_SPACING: Duration = Duration::from_millis(1100);
 /// Browsing with recordings returns only ~20 releases per page; stop after
 /// this many pages so a huge group cannot keep the worker busy for minutes.
 const MAX_PRESSING_PAGES: usize = 12;
+/// Pages (about 20 releases each, with recordings) read to find the album's
+/// usual tracklist. A sample is enough; the rest rank by track count.
+const MAX_CONSENSUS_PAGES: usize = 4;
+/// Groups with fewer releases have nothing to compare, so no extra request.
+const MIN_CONSENSUS_RELEASES: usize = 3;
 const MAX_RETRIES: u32 = 3;
+/// Genres written to the `GENRE` tag; MusicBrainz lists many niche ones.
+const MAX_GENRES: usize = 3;
 
 static HTTP: OnceLock<ureq::Agent> = OnceLock::new();
 static LAST_REQUEST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -152,6 +159,9 @@ pub struct ReleaseCandidate {
     pub primary_type: String,
     pub secondary_types: Vec<String>,
     pub formats: Vec<String>,
+    /// Track titles of the audio media, in order. Empty when MusicBrainz
+    /// could not be asked for them; ranking then falls back to track counts.
+    pub tracklist: Vec<String>,
     pub score: i32,
 }
 
@@ -304,16 +314,43 @@ pub struct ReleaseInfo {
     pub title: String,
     pub artist: String,
     pub date: String,
+    /// Date of the release group's earliest release (MusicBrainz's
+    /// `first-release-date`), or empty when unknown.
+    pub first_release_date: String,
     pub country: String,
     pub status: String,
     pub disambiguation: String,
     pub primary_type: String,
+    /// Display-ready genres (most voted first), at most [`MAX_GENRES`].
+    pub genres: Vec<String>,
     pub tracks: Vec<TrackInfo>,
 }
 
 impl ReleaseInfo {
+    /// The `GENRE` tag value: every genre joined with `; `, or empty.
+    pub fn genre_tag(&self) -> String {
+        self.genres.join("; ")
+    }
+
     pub fn year(&self) -> &str {
         self.date.get(..4).unwrap_or("")
+    }
+
+    /// The `DATE` tag value: when the album first came out, not when this
+    /// pressing did (a remaster can be decades later). That is the release
+    /// group's first release date, or this release's own date when that is
+    /// earlier or the group has none.
+    pub fn tag_date(&self) -> String {
+        let candidates = [self.first_release_date.trim(), self.date.trim()];
+        candidates
+            .into_iter()
+            .filter(|date| {
+                date.get(..4)
+                    .is_some_and(|year| year.parse::<u16>().is_ok())
+            })
+            .min()
+            .unwrap_or_default()
+            .to_string()
     }
 
     /// Singles are stored as loose files in the artist folder instead of
@@ -396,6 +433,19 @@ struct ReleaseGroup {
     id: Option<String>,
     #[serde(rename = "primary-type", default)]
     primary_type: Option<String>,
+    #[serde(rename = "first-release-date", default)]
+    first_release_date: Option<String>,
+    #[serde(default)]
+    genres: Vec<MbGenre>,
+}
+
+/// A community-voted MusicBrainz genre (`inc=genres`).
+#[derive(Debug, Deserialize)]
+struct MbGenre {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    count: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -455,6 +505,8 @@ struct DetailRelease {
     #[serde(rename = "release-group", default)]
     release_group: Option<ReleaseGroup>,
     #[serde(default)]
+    genres: Vec<MbGenre>,
+    #[serde(default)]
     media: Vec<DetailMedium>,
 }
 
@@ -506,7 +558,7 @@ struct ItunesSearchResponse {
     results: Vec<ItunesAlbum>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ItunesAlbum {
     #[serde(rename = "collectionName", default)]
     collection_name: String,
@@ -581,12 +633,70 @@ pub fn get_group_releases(
         ],
     )?;
 
-    Ok(candidates_from_group(response, group))
+    // Track titles tell the standard album from a pressing with a renamed or
+    // missing track. Best effort: without them the ranking uses track counts.
+    let tracklists = if response.releases.len() >= MIN_CONSENSUS_RELEASES {
+        fetch_group_tracklists(&group.mbid)
+    } else {
+        HashMap::new()
+    };
+    Ok(candidates_from_group(response, group, &tracklists))
+}
+
+/// Track titles of up to [`MAX_CONSENSUS_PAGES`] pages of the group's
+/// releases, by release MBID. A failed page ends the lookup quietly with what
+/// was read so far.
+fn fetch_group_tracklists(group_mbid: &str) -> HashMap<String, Vec<String>> {
+    let mut tracklists = HashMap::new();
+    let mut offset = 0usize;
+    for _ in 0..MAX_CONSENSUS_PAGES {
+        let Ok(response) = fetch_detail_page(group_mbid, offset, 1) else {
+            break;
+        };
+        let received = response.releases.len();
+        for release in &response.releases {
+            tracklists.insert(release.id.clone(), detail_track_titles(release));
+        }
+        offset += received;
+        if received == 0 || offset >= response.release_count {
+            break;
+        }
+    }
+    tracklists
+}
+
+/// The titles `release_info_from_detail` would tag, audio media only.
+fn detail_track_titles(release: &DetailRelease) -> Vec<String> {
+    let mut media: Vec<&DetailMedium> = release
+        .media
+        .iter()
+        .filter(|medium| !medium.tracks.is_empty() && !is_video_medium(medium))
+        .collect();
+    media.sort_by_key(|medium| medium.position.unwrap_or(u32::MAX));
+    let mut titles = Vec::new();
+    for medium in media {
+        let mut tracks: Vec<&DetailTrack> = medium.tracks.iter().collect();
+        tracks.sort_by_key(|track| track.position.unwrap_or(u32::MAX));
+        for track in tracks {
+            if track.recording.as_ref().is_some_and(|rec| rec.video) {
+                continue;
+            }
+            let title = track
+                .recording
+                .as_ref()
+                .and_then(|rec| rec.title.clone())
+                .or_else(|| track.title.clone())
+                .unwrap_or_default();
+            titles.push(title);
+        }
+    }
+    titles
 }
 
 fn candidates_from_group(
     response: BrowseReleasesResponse,
     group: &ReleaseGroupCandidate,
+    tracklists: &HashMap<String, Vec<String>>,
 ) -> Vec<ReleaseCandidate> {
     // Video discs (DVD-Video, Blu-ray, ...) have no audio tracks to download.
     // They would otherwise win on track count and fail once chosen, so a
@@ -612,6 +722,7 @@ fn candidates_from_group(
                 .iter()
                 .filter_map(|medium| medium.format.clone())
                 .collect();
+            let tracklist = tracklists.get(&release.id).cloned().unwrap_or_default();
             ReleaseCandidate {
                 mbid: release.id,
                 title: release.title,
@@ -624,6 +735,7 @@ fn candidates_from_group(
                 primary_type: group.primary_type.clone(),
                 secondary_types: group.secondary_types.clone(),
                 formats,
+                tracklist,
                 score: 0,
             }
         })
@@ -743,24 +855,118 @@ fn score_group(group: &ReleaseGroupCandidate, query_artist: &str, query_album: &
     score.round() as i32
 }
 
-/// Rank the pressings inside one release group. Remastered releases come
-/// first; within that group the existing edition/format heuristics apply.
+/// Releases whose consensus is at least this fraction of the best one count as
+/// "the standard tracklist" (a remaster of it may then be preferred).
+const STANDARD_CONSENSUS: f64 = 0.85;
+/// Score penalty for a tracklist nobody else shares (lower score is better).
+const CONSENSUS_PENALTY: f64 = 80.0;
+
+/// Rank the pressings inside one release group. The pressing most like the
+/// group's other official releases comes first (see [`consensus_support`]);
+/// within the standard tracklist, remastered releases lead and the existing
+/// edition/format heuristics decide the rest.
 fn rank_group_releases(
     mut releases: Vec<ReleaseCandidate>,
     group: &ReleaseGroupCandidate,
 ) -> Vec<ReleaseCandidate> {
-    for release in &mut releases {
-        release.score = score_release(release, &group.artist, &group.title);
+    let support = consensus_support(&releases);
+    let best = support.iter().cloned().fold(0.0f64, f64::max);
+    let asked_deluxe = {
+        let title = normalize_text(&group.title);
+        title.contains("deluxe") || title.contains("expanded")
+    };
+    // (normalised consensus, adjusted score) per release.
+    let mut standard = Vec::with_capacity(releases.len());
+    for (release, support) in releases.iter_mut().zip(&support) {
+        let norm = if best > 0.0 { support / best } else { 1.0 };
+        let mut penalty = (1.0 - norm) * CONSENSUS_PENALTY;
+        if asked_deluxe {
+            // The group is itself an extended edition; its tracklist is the
+            // point, not a deviation.
+            penalty *= 0.25;
+        }
+        release.score =
+            score_release(release, &group.artist, &group.title) + penalty.round() as i32;
+        standard.push((release.mbid.clone(), norm >= STANDARD_CONSENSUS));
     }
+    let is_standard = |release: &ReleaseCandidate| {
+        standard
+            .iter()
+            .any(|(mbid, standard)| *standard && *mbid == release.mbid)
+    };
     releases.sort_by(|a, b| {
-        preferred_remaster(b)
-            .cmp(&preferred_remaster(a))
+        (preferred_remaster(b) && is_standard(b))
+            .cmp(&(preferred_remaster(a) && is_standard(a)))
             .then_with(|| a.score.cmp(&b.score))
+            // Oldest first (the original issue); undated releases last.
+            .then_with(|| (a.date.is_empty(), &a.date).cmp(&(b.date.is_empty(), &b.date)))
             .then_with(|| a.track_count.cmp(&b.track_count))
-            .then_with(|| a.date.cmp(&b.date))
             .then_with(|| a.mbid.cmp(&b.mbid))
     });
     releases
+}
+
+/// How much of the group's evidence backs each release being the standard
+/// edition: the weighted sum of how alike every release in the group is to it
+/// (itself included, so a bootleg cannot borrow the standing of the official
+/// release it resembles). Official releases weigh most; bootlegs and promos
+/// barely count. A release with an odd track count, or one renamed track
+/// ("(reshoot)"), resembles few others and scores low. Age is deliberately
+/// not part of this: the oldest release is often a promo or limited edition.
+fn consensus_support(releases: &[ReleaseCandidate]) -> Vec<f64> {
+    let weights: Vec<f64> = releases
+        .iter()
+        .map(
+            |release| match release.status.to_ascii_lowercase().as_str() {
+                "official" => 1.0,
+                "" => 0.6,
+                "bootleg" => 0.1,
+                _ => 0.25,
+            },
+        )
+        .collect();
+    (0..releases.len())
+        .map(|i| {
+            (0..releases.len())
+                .map(|j| {
+                    let alike = if i == j {
+                        1.0
+                    } else {
+                        tracklist_similarity(&releases[i], &releases[j])
+                    };
+                    weights[j] * alike
+                })
+                .sum()
+        })
+        .collect()
+}
+
+/// 0.0 to 1.0. Different track counts share nothing. With titles on both
+/// sides it is the fraction of identical titles to the sixth power (one
+/// renamed track out of ten counts about 0.53, so it clearly loses to a full
+/// match). Without titles an equal track count is good but not conclusive
+/// evidence (0.9).
+fn tracklist_similarity(a: &ReleaseCandidate, b: &ReleaseCandidate) -> f64 {
+    if a.track_count != b.track_count {
+        return 0.0;
+    }
+    if a.tracklist.len() != b.tracklist.len() || a.tracklist.is_empty() {
+        return 0.9;
+    }
+    let same = a
+        .tracklist
+        .iter()
+        .zip(&b.tracklist)
+        .filter(|(x, y)| track_key(x) == track_key(y))
+        .count();
+    (same as f64 / a.tracklist.len() as f64).powi(6)
+}
+
+/// Track title for comparison: case, accents and punctuation ignored, plus
+/// remaster/bonus/edition annotations in brackets. Other annotations such as
+/// "(reshoot)" or "(live)" are kept, they make a different track.
+fn track_key(title: &str) -> String {
+    normalize_text(&strip_release_noise(title))
 }
 
 fn preferred_remaster(release: &ReleaseCandidate) -> bool {
@@ -959,7 +1165,7 @@ pub fn get_release(mbid: &str) -> Result<ReleaseInfo> {
         &[
             (
                 "inc",
-                "recordings+artist-credits+release-groups".to_string(),
+                "recordings+artist-credits+release-groups+genres".to_string(),
             ),
             ("fmt", "json".to_string()),
         ],
@@ -972,10 +1178,19 @@ pub fn get_release(mbid: &str) -> Result<ReleaseInfo> {
 ///
 /// `Ok(None)` means neither service had a usable cover; hard failures are
 /// returned so the caller can log them without failing the album download.
-pub fn fetch_cover(artist: &str, album: &str, release_mbid: &str) -> Result<Option<CoverArt>> {
+///
+/// `release_type` is the MusicBrainz primary type (`Album`, `EP`, `Single`, …).
+/// iTunes lists an album and its title-track single under the same name
+/// (`Paranoid` and `Paranoid - Single`), so it decides which one to take.
+pub fn fetch_cover(
+    artist: &str,
+    album: &str,
+    release_type: &str,
+    release_mbid: &str,
+) -> Result<Option<CoverArt>> {
     let mut problems = Vec::new();
 
-    match fetch_itunes_cover(artist, album) {
+    match fetch_itunes_cover(artist, album, release_type) {
         Ok(Some(data)) => {
             return Ok(Some(CoverArt {
                 data,
@@ -1004,7 +1219,7 @@ pub fn fetch_cover(artist: &str, album: &str, release_mbid: &str) -> Result<Opti
     }
 }
 
-fn fetch_itunes_cover(artist: &str, album: &str) -> Result<Option<Vec<u8>>> {
+fn fetch_itunes_cover(artist: &str, album: &str, release_type: &str) -> Result<Option<Vec<u8>>> {
     let album_term = strip_release_noise(album);
     if album_term.is_empty() {
         return Ok(None);
@@ -1013,7 +1228,7 @@ fn fetch_itunes_cover(artist: &str, album: &str) -> Result<Option<Vec<u8>>> {
     let mut search_error = None;
     match itunes_search(&album_term, "album", Some("albumTerm")) {
         Ok(results) => {
-            if let Some(found) = best_itunes_match(&results, artist, album) {
+            if let Some(found) = best_itunes_match(&results, artist, album, release_type) {
                 return fetch_itunes_artwork(found);
             }
         }
@@ -1029,7 +1244,7 @@ fn fetch_itunes_cover(artist: &str, album: &str) -> Result<Option<Vec<u8>>> {
     if !song_term.is_empty() {
         match itunes_search(&song_term, "song", None) {
             Ok(results) => {
-                if let Some(found) = best_itunes_match(&results, artist, album) {
+                if let Some(found) = best_itunes_match(&results, artist, album, release_type) {
                     return fetch_itunes_artwork(found);
                 }
             }
@@ -1123,10 +1338,12 @@ fn best_itunes_match<'a>(
     results: &'a [ItunesAlbum],
     artist: &str,
     album: &str,
+    release_type: &str,
 ) -> Option<&'a ItunesAlbum> {
     let wanted_artist = normalize_text(artist);
     let wanted_album = normalize_text(strip_itunes_suffix(album));
     let wanted_key = title_key(album);
+    let wanted_type = wanted_itunes_type(release_type, album);
     if wanted_artist.is_empty() || wanted_key.is_empty() {
         return None;
     }
@@ -1150,6 +1367,12 @@ fn best_itunes_match<'a>(
                 return None;
             }
             let mut score = artist_score + album_score;
+            // Same title, different storefront type: an album must not take
+            // the single's artwork (or the other way round).
+            let result_type = itunes_release_type(&result.collection_name);
+            if result_type == wanted_type {
+                score += 0.5;
+            }
             if exact_album {
                 score += 1.5;
             } else if base_album {
@@ -1200,6 +1423,34 @@ fn strip_itunes_suffix(title: &str) -> &str {
     trimmed
 }
 
+/// Storefront release type of an iTunes collection name: `Single`, `EP` or
+/// `Album` (iTunes leaves the suffix off albums).
+fn itunes_release_type(collection_name: &str) -> &'static str {
+    let trimmed = collection_name.trim();
+    if let Some((_, suffix)) = trimmed.rsplit_once(" - ") {
+        match suffix.trim().to_ascii_lowercase().as_str() {
+            "single" => return "single",
+            "ep" => return "ep",
+            _ => {}
+        }
+    }
+    "album"
+}
+
+/// The iTunes type a MusicBrainz release should map to. An explicit
+/// `- Single`/`- EP` in the title wins over the primary type.
+fn wanted_itunes_type(release_type: &str, album: &str) -> &'static str {
+    match itunes_release_type(album) {
+        "album" => {}
+        explicit => return explicit,
+    }
+    match release_type.trim().to_ascii_lowercase().as_str() {
+        "single" => "single",
+        "ep" => "ep",
+        _ => "album",
+    }
+}
+
 fn title_key(title: &str) -> String {
     normalize_text(&strip_release_noise(strip_itunes_suffix(title)))
 }
@@ -1214,6 +1465,7 @@ fn release_info_from_detail(detail: DetailRelease) -> Result<ReleaseInfo> {
         disambiguation,
         artist_credit,
         release_group,
+        genres: release_genres,
         mut media,
     } = detail;
     let release_artist = join_artist_credit(&artist_credit);
@@ -1291,14 +1543,23 @@ fn release_info_from_detail(detail: DetailRelease) -> Result<ReleaseInfo> {
         ));
     }
 
-    let (release_group_mbid, primary_type) = release_group
+    let (release_group_mbid, primary_type, first_release_date, group_genres) = release_group
         .map(|group| {
             (
                 group.id.unwrap_or_default(),
                 group.primary_type.unwrap_or_default(),
+                group.first_release_date.unwrap_or_default(),
+                group.genres,
             )
         })
         .unwrap_or_default();
+    // The release group carries the votes of every pressing; fall back to the
+    // release's own genres when nobody has tagged the group.
+    let genres = if group_genres.is_empty() {
+        pick_genres(release_genres)
+    } else {
+        pick_genres(group_genres)
+    };
 
     Ok(ReleaseInfo {
         mbid: id,
@@ -1306,12 +1567,53 @@ fn release_info_from_detail(detail: DetailRelease) -> Result<ReleaseInfo> {
         title,
         artist: release_artist,
         date: date.unwrap_or_default(),
+        first_release_date,
         country: country.unwrap_or_default(),
         status: status.unwrap_or_default(),
         disambiguation: disambiguation.unwrap_or_default(),
         primary_type,
+        genres,
         tracks,
     })
+}
+
+/// Most voted genres first (ties alphabetical), capitalised for display and
+/// deduplicated, limited to [`MAX_GENRES`].
+fn pick_genres(mut genres: Vec<MbGenre>) -> Vec<String> {
+    genres.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+    let mut picked: Vec<String> = Vec::new();
+    for genre in genres {
+        if genre.count < 0 {
+            continue;
+        }
+        let name = display_genre(&genre.name);
+        if !name.is_empty() && !picked.contains(&name) {
+            picked.push(name);
+        }
+        if picked.len() == MAX_GENRES {
+            break;
+        }
+    }
+    picked
+}
+
+/// MusicBrainz genre names are lowercase (`alternative rock`, `r&b`); capitalise
+/// each word the way players usually show them.
+fn display_genre(name: &str) -> String {
+    let mut out = String::new();
+    let mut start_of_word = true;
+    for ch in name.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if start_of_word {
+            out.extend(ch.to_uppercase());
+        } else {
+            out.push(ch);
+        }
+        start_of_word = matches!(ch, ' ' | '-' | '&' | '/' | '(');
+    }
+    out
 }
 
 pub fn build_group_query(artist: &str, album: &str) -> String {
@@ -1402,11 +1704,11 @@ fn score_release(candidate: &ReleaseCandidate, query_artist: &str, query_album: 
         }
     }
 
-    // Deluxe/live/expanded editions balloon the track count. The track count
-    // term alone already separates them, but the keyword penalties make the
-    // intent explicit and keep a live album from outranking the studio one.
-    score += candidate.track_count as f64 * 2.0;
-
+    // Track counts are judged against the group's other releases (see
+    // `consensus_support`); a smaller number is not better in itself, a
+    // 4-track promo is no more "standard" than a 10-track album.
+    // The keyword penalties keep deluxe/live editions from outranking the
+    // studio album.
     let blob = format!(
         "{} {} {}",
         candidate.title,
@@ -1536,6 +1838,7 @@ mod tests {
             primary_type: "Album".into(),
             secondary_types: Vec::new(),
             formats: vec!["CD".into()],
+            tracklist: Vec::new(),
             score: 0,
         }
     }
@@ -1744,7 +2047,7 @@ mod tests {
         }"#;
         let response: BrowseReleasesResponse = serde_json::from_str(json).unwrap();
         let group = group_candidate("Ride the Lightning", "Album", "1984");
-        let releases = candidates_from_group(response, &group);
+        let releases = candidates_from_group(response, &group, &HashMap::new());
         assert_eq!(releases.len(), 2);
         assert_eq!(releases[0].mbid, "remaster");
         assert!(releases[0].is_remastered());
@@ -1777,7 +2080,7 @@ mod tests {
         }"#;
         let response: BrowseReleasesResponse = serde_json::from_str(json).unwrap();
         let group = group_candidate("Pulse", "Album", "1995");
-        let releases = candidates_from_group(response, &group);
+        let releases = candidates_from_group(response, &group, &HashMap::new());
         let ids: Vec<&str> = releases.iter().map(|r| r.mbid.as_str()).collect();
         assert!(!ids.contains(&"dvd") && !ids.contains(&"bluray"), "{ids:?}");
         assert_eq!(releases.len(), 2);
@@ -1798,7 +2101,10 @@ mod tests {
         }"#;
         let response: BrowseReleasesResponse = serde_json::from_str(json).unwrap();
         let group = group_candidate("Concert", "Album", "2006");
-        assert_eq!(candidates_from_group(response, &group).len(), 1);
+        assert_eq!(
+            candidates_from_group(response, &group, &HashMap::new()).len(),
+            1
+        );
     }
 
     #[test]
@@ -1806,6 +2112,34 @@ mod tests {
         let mut c = candidate("Album", 10);
         c.formats = vec!["CD".into(), "CD".into(), "DVD".into()];
         assert_eq!(c.format_summary(), "2×CD");
+    }
+
+    #[test]
+    fn tag_date_is_the_albums_first_release_not_the_pressings() {
+        let media =
+            r#""media":[{"position":1,"tracks":[{"position":1,"recording":{"title":"One"}}]}]"#;
+        let parse = |date: &str, group: &str| -> ReleaseInfo {
+            release_info_from_detail(
+                serde_json::from_str(&format!(
+                    r#"{{"id":"r","title":"T","date":"{date}","release-group":{{{group}"id":"g"}},{media}}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+
+        // A 2011 remaster of a 1979 album is tagged 1979.
+        let remaster = parse("2011-09-26", r#""first-release-date":"1979-11-30","#);
+        assert_eq!(remaster.date, "2011-09-26");
+        assert_eq!(remaster.tag_date(), "1979-11-30");
+
+        // A stale or missing group date never beats an earlier pressing.
+        let earlier = parse("1979-11-30", r#""first-release-date":"1980","#);
+        assert_eq!(earlier.tag_date(), "1979-11-30");
+        let unknown = parse("2011-09-26", r#""first-release-date":"","#);
+        assert_eq!(unknown.tag_date(), "2011-09-26");
+        let none = parse("", "");
+        assert_eq!(none.tag_date(), "");
     }
 
     #[test]
@@ -1884,7 +2218,7 @@ mod tests {
                 "https://example.com/dirty-100x100bb.jpg",
             ),
         ];
-        let found = best_itunes_match(&results, "Alice in Chains", "Dirt").unwrap();
+        let found = best_itunes_match(&results, "Alice in Chains", "Dirt", "Album").unwrap();
         assert_eq!(found.collection_name, "Dirt");
         assert_eq!(
             found.artwork_url_100.as_deref(),
@@ -1911,7 +2245,7 @@ mod tests {
                 "https://example.com/c-100x100bb.jpg",
             ),
         ];
-        assert!(best_itunes_match(&results, "Alice in Chains", "Dirt").is_none());
+        assert!(best_itunes_match(&results, "Alice in Chains", "Dirt", "Album").is_none());
     }
 
     #[test]
@@ -1928,9 +2262,9 @@ mod tests {
                 "https://example.com/single-100x100bb.jpg",
             ),
         ];
-        let found = best_itunes_match(&results, "Florence Black", "EP II").unwrap();
+        let found = best_itunes_match(&results, "Florence Black", "EP II", "EP").unwrap();
         assert_eq!(found.collection_name, "Ep II - EP");
-        let found = best_itunes_match(&results, "Florence Black", "Smoke").unwrap();
+        let found = best_itunes_match(&results, "Florence Black", "Smoke", "Single").unwrap();
         assert_eq!(found.collection_name, "Smoke - Single");
     }
 
@@ -1948,8 +2282,35 @@ mod tests {
                 "https://example.com/live-100x100bb.jpg",
             ),
         ];
-        let found = best_itunes_match(&results, "Alice in Chains", "Dirt (Live)").unwrap();
+        let found = best_itunes_match(&results, "Alice in Chains", "Dirt (Live)", "Album").unwrap();
         assert_eq!(found.collection_name, "Dirt (Live)");
+    }
+
+    #[test]
+    fn itunes_album_does_not_take_the_same_named_single_artwork() {
+        let single = itunes_album(
+            "Black Sabbath",
+            "Paranoid - Single",
+            "https://example.com/single-100x100bb.jpg",
+        );
+        let album = itunes_album(
+            "Black Sabbath",
+            "Paranoid",
+            "https://example.com/album-100x100bb.jpg",
+        );
+        // Either order: the single must not win on a tie.
+        for results in [
+            vec![album.clone(), single.clone()],
+            vec![single.clone(), album.clone()],
+        ] {
+            let found = best_itunes_match(&results, "Black Sabbath", "Paranoid", "Album").unwrap();
+            assert_eq!(found.collection_name, "Paranoid");
+            let found = best_itunes_match(&results, "Black Sabbath", "Paranoid", "Single").unwrap();
+            assert_eq!(found.collection_name, "Paranoid - Single");
+        }
+        // Only the single exists: still better than nothing.
+        let only = vec![single];
+        assert!(best_itunes_match(&only, "Black Sabbath", "Paranoid", "Album").is_some());
     }
 
     #[test]
@@ -1984,15 +2345,71 @@ mod tests {
         assert_eq!(response.results[0].artist_name, "Alice in Chains");
     }
 
+    fn genre(name: &str, count: i64) -> MbGenre {
+        MbGenre {
+            name: name.to_string(),
+            count,
+        }
+    }
+
+    #[test]
+    fn genres_are_ranked_capitalised_deduplicated_and_capped() {
+        let picked = pick_genres(vec![
+            genre("art rock", 3),
+            genre("alternative rock", 12),
+            genre("r&b", 5),
+            genre("Alternative Rock", 2),
+            genre("electronic", 1),
+            genre("", 40),
+        ]);
+        assert_eq!(picked, ["Alternative Rock", "R&B", "Art Rock"]);
+        assert!(pick_genres(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn display_genre_capitalises_each_word() {
+        assert_eq!(display_genre("  hip hop "), "Hip Hop");
+        assert_eq!(display_genre("drum and bass"), "Drum And Bass");
+        assert_eq!(display_genre("post-punk"), "Post-Punk");
+        assert_eq!(display_genre("r&b"), "R&B");
+    }
+
+    #[test]
+    fn release_group_genres_win_over_release_genres() {
+        let detail = |json: &str| -> ReleaseInfo {
+            release_info_from_detail(serde_json::from_str(json).unwrap()).unwrap()
+        };
+        let media =
+            r#""media":[{"position":1,"tracks":[{"position":1,"title":"A","length":1000}]}]"#;
+        let with_group = detail(&format!(
+            r#"{{"id":"r","title":"T","genres":[{{"name":"jazz","count":1}}],
+            "release-group":{{"id":"g","primary-type":"Album","genres":[{{"name":"rock","count":4}}]}},{media}}}"#
+        ));
+        assert_eq!(with_group.genres, ["Rock"]);
+        assert_eq!(with_group.genre_tag(), "Rock");
+
+        let release_only = detail(&format!(
+            r#"{{"id":"r","title":"T","genres":[{{"name":"jazz","count":1}},{{"name":"blues","count":2}}],
+            "release-group":{{"id":"g","genres":[]}},{media}}}"#
+        ));
+        assert_eq!(release_only.genre_tag(), "Blues; Jazz");
+
+        let none = detail(&format!(r#"{{"id":"r","title":"T",{media}}}"#));
+        assert!(none.genres.is_empty());
+        assert_eq!(none.genre_tag(), "");
+    }
+
     fn pressing(mbid: &str, status: &str, lengths: &[Option<u64>]) -> ReleaseInfo {
         let titles = ["In the Flesh?", "The Thin Ice", "Hey You"];
         let discs = [(1, 1), (1, 2), (2, 1)];
         ReleaseInfo {
             mbid: mbid.into(),
             release_group_mbid: "group".into(),
+            genres: Vec::new(),
             title: "The Wall".into(),
             artist: "Pink Floyd".into(),
             date: "1979".into(),
+            first_release_date: String::new(),
             country: "GB".into(),
             status: status.into(),
             disambiguation: String::new(),
@@ -2070,5 +2487,144 @@ mod tests {
 
         // Nothing observed: nothing to match against.
         assert!(best_matching_pressing(&wanted([None, None, None]), &gaps, "x", 5.0).is_none());
+    }
+
+    fn pressing_candidate(mbid: &str, date: &str, titles: &[&str]) -> ReleaseCandidate {
+        let mut release = candidate("Death Magnetic", titles.len() as u32);
+        release.mbid = mbid.into();
+        release.date = date.into();
+        release.tracklist = titles.iter().map(|t| t.to_string()).collect();
+        release
+    }
+
+    const TEN: [&str; 10] = [
+        "That Was Just Your Life",
+        "The End of the Line",
+        "Broken, Beat & Scarred",
+        "The Day That Never Comes",
+        "All Nightmare Long",
+        "Cyanide",
+        "The Unforgiven III",
+        "The Judas Kiss",
+        "Suicide & Redemption",
+        "My Apocalypse",
+    ];
+
+    #[test]
+    fn a_four_track_release_does_not_beat_the_standard_album() {
+        let group = group_candidate("Death Magnetic", "Album", "2008-09-12");
+        let mut releases = vec![
+            // Earliest and smallest, as a promo sampler would be.
+            pressing_candidate("sampler", "2008-08-01", &TEN[..4]),
+            pressing_candidate("cd", "2008-09-12", &TEN),
+            pressing_candidate("digital", "2008-09-12", &TEN),
+            pressing_candidate("vinyl", "2008-09-12", &TEN),
+        ];
+        releases[0].status = "Promotion".into();
+        let ranked = rank_group_releases(releases, &group);
+        assert_eq!(ranked[0].track_count, 10);
+        assert_eq!(ranked.last().unwrap().mbid, "sampler");
+    }
+
+    #[test]
+    fn even_an_official_four_track_release_loses_without_track_titles() {
+        // Only track counts known (the detail lookup failed).
+        let group = group_candidate("Death Magnetic", "Album", "2008-09-12");
+        let mut small = candidate("Death Magnetic", 4);
+        small.mbid = "small".into();
+        let releases = vec![
+            small,
+            candidate("Death Magnetic", 10),
+            candidate("Death Magnetic", 10),
+        ];
+        let ranked = rank_group_releases(releases, &group);
+        assert_eq!(ranked[0].track_count, 10);
+    }
+
+    #[test]
+    fn a_pressing_with_a_renamed_track_is_not_the_standard() {
+        let group = group_candidate("Death Magnetic", "Album", "2008-09-12");
+        let mut odd = TEN;
+        odd[2] = "Broken, Beat & Scarred (reshoot)";
+        let releases = vec![
+            // The odd one is even the oldest and a remaster.
+            {
+                let mut release = pressing_candidate("reshoot", "2008-09-01", &odd);
+                release.disambiguation = "remastered".into();
+                release
+            },
+            pressing_candidate("cd", "2008-09-12", &TEN),
+            pressing_candidate("cd-us", "2008-09-12", &TEN),
+            pressing_candidate("digital", "2008-09-12", &TEN),
+        ];
+        let ranked = rank_group_releases(releases, &group);
+        assert_ne!(ranked[0].mbid, "reshoot");
+    }
+
+    #[test]
+    fn remaster_annotations_in_track_titles_do_not_split_the_standard() {
+        let group = group_candidate("Death Magnetic", "Album", "2008-09-12");
+        let mut remastered_titles = TEN.map(|t| t.to_string());
+        remastered_titles[0] = "That Was Just Your Life (Remastered 2021)".into();
+        let remastered: Vec<&str> = remastered_titles.iter().map(String::as_str).collect();
+        let mut remaster = pressing_candidate("remaster", "2021-01-01", &remastered);
+        remaster.disambiguation = "2021 remaster".into();
+        let releases = vec![
+            pressing_candidate("cd", "2008-09-12", &TEN),
+            pressing_candidate("digital", "2008-09-12", &TEN),
+            remaster,
+        ];
+        let ranked = rank_group_releases(releases, &group);
+        assert_eq!(ranked[0].mbid, "remaster");
+    }
+
+    #[test]
+    fn the_common_tracklist_outvotes_a_few_extended_reissues() {
+        let group = group_candidate("Death Magnetic", "Album", "2008-09-12");
+        let mut extended = TEN.to_vec();
+        extended.push("Bonus Track");
+        let mut releases = Vec::new();
+        for n in 0..4 {
+            releases.push(pressing_candidate(&format!("std{n}"), "2008-09-12", &TEN));
+        }
+        for n in 0..2 {
+            releases.push(pressing_candidate(
+                &format!("ext{n}"),
+                "2005-01-01",
+                &extended,
+            ));
+        }
+        let ranked = rank_group_releases(releases, &group);
+        assert!(ranked[0].mbid.starts_with("std"));
+    }
+
+    #[test]
+    fn undated_releases_do_not_win_ties_on_age() {
+        let group = group_candidate("Death Magnetic", "Album", "2008-09-12");
+        let mut undated = candidate("Death Magnetic", 10);
+        undated.mbid = "undated".into();
+        undated.date = String::new();
+        let mut dated = candidate("Death Magnetic", 10);
+        dated.mbid = "dated".into();
+        let ranked = rank_group_releases(vec![undated, dated], &group);
+        assert_eq!(ranked[0].mbid, "dated");
+    }
+
+    #[test]
+    fn detail_track_titles_skip_video_and_follow_disc_order() {
+        let json = r#"{"id": "r", "title": "T", "media": [
+          {"position": 2, "format": "CD", "tracks": [
+            {"position": 1, "title": "Three", "recording": {"title": "Three"}}]},
+          {"position": 3, "format": "DVD-Video", "tracks": [
+            {"position": 1, "title": "Clip", "recording": {"title": "Clip", "video": true}}]},
+          {"position": 1, "format": "CD", "tracks": [
+            {"position": 2, "title": "Two"},
+            {"position": 1, "title": "One", "recording": {"title": "One (Album Version)"}}]}
+        ]}"#;
+        let release: DetailRelease = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            detail_track_titles(&release),
+            ["One (Album Version)", "Two", "Three"]
+        );
     }
 }

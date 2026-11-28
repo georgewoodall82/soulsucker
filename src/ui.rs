@@ -1955,9 +1955,11 @@ mod tests {
         ReleaseInfo {
             mbid: "release-id".into(),
             release_group_mbid: "group-id".into(),
+            genres: Vec::new(),
             title: "Test Album".into(),
             artist: "Test Artist".into(),
             date: "2020-01-02".into(),
+            first_release_date: String::new(),
             country: "GB".into(),
             status: "Official".into(),
             disambiguation: String::new(),
@@ -2000,6 +2002,7 @@ mod tests {
             primary_type: "Album".into(),
             secondary_types: Vec::new(),
             formats: vec!["CD".into()],
+            tracklist: Vec::new(),
             score: 0,
         }
     }

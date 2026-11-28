@@ -151,9 +151,14 @@ pub struct DownloadRequest {
     pub job_id: u64,
     pub artist: String,
     pub album: String,
+    /// MusicBrainz primary type (`Album`, `EP`, `Single`, …); picks the right
+    /// storefront cover when an album and a single share a title.
+    pub release_type: String,
     pub date: String,
     pub release_mbid: String,
     pub release_group_mbid: String,
+    /// `GENRE` tag value from MusicBrainz (empty when unknown).
+    pub genre: String,
     pub album_dir: PathBuf,
     /// The tracks are loose files in the artist folder (a single), so the
     /// folder does not belong to this release and gets no `cover.jpg`.
@@ -770,6 +775,7 @@ impl Session {
         let release_mbid = request.release_mbid.clone();
         let cover_artist = request.artist.clone();
         let cover_album = request.album.clone();
+        let cover_type = request.release_type.clone();
         let wants_folder_cover = request.options.folder_cover && !request.loose_files;
         let folder_cover_missing = wants_folder_cover
             && (request.force || !request.album_dir.join(cover::FOLDER_COVER_NAME).exists());
@@ -847,7 +853,14 @@ impl Session {
             );
             if folder_cover_missing {
                 // The tracks are there but the folder cover is not.
-                self.fetch_cover(job_id, cover_artist, cover_album, release_mbid, true);
+                self.fetch_cover(
+                    job_id,
+                    cover_artist,
+                    cover_album,
+                    cover_type,
+                    release_mbid,
+                    true,
+                );
             }
             return;
         }
@@ -859,6 +872,7 @@ impl Session {
             job_id,
             cover_artist,
             cover_album,
+            cover_type,
             release_mbid,
             wants_folder_cover,
         );
@@ -1007,6 +1021,7 @@ impl Session {
         job_id: u64,
         artist: String,
         album: String,
+        release_type: String,
         release_mbid: String,
         folder_cover: bool,
     ) {
@@ -1014,16 +1029,17 @@ impl Session {
         let spawned = thread::Builder::new()
             .name("cover-art".to_string())
             .spawn(move || {
-                let result = musicbrainz::fetch_cover(&artist, &album, &release_mbid)
-                    .map_err(|err| err.to_string())
-                    .map(|art| {
-                        art.map(|art| {
-                            let folder_jpeg = folder_cover.then(|| {
-                                cover::folder_jpeg(&art.data).map_err(|err| format!("{err:#}"))
-                            });
-                            FetchedCover { art, folder_jpeg }
-                        })
-                    });
+                let result =
+                    musicbrainz::fetch_cover(&artist, &album, &release_type, &release_mbid)
+                        .map_err(|err| err.to_string())
+                        .map(|art| {
+                            art.map(|art| {
+                                let folder_jpeg = folder_cover.then(|| {
+                                    cover::folder_jpeg(&art.data).map_err(|err| format!("{err:#}"))
+                                });
+                                FetchedCover { art, folder_jpeg }
+                            })
+                        });
                 let _ = tx.send(SessionCommand::CoverReady { job_id, result });
             });
         if let Err(err) = spawned {
@@ -1640,6 +1656,7 @@ impl Session {
                 staging: active.staging,
                 username: active.username,
                 remote_path: active.path,
+                waive_length: false,
             },
         );
     }
@@ -1693,27 +1710,20 @@ impl Session {
                 continue;
             };
             free -= 1;
-            self.spawn_verification(
-                index,
-                check.staged,
-                check.staging,
-                check.attempt_no,
-                check.username,
-                check.remote_path,
-            );
+            self.spawn_verification(index, check);
         }
     }
 
     /// Verify (and, without album gain, convert) a staged file in a worker.
-    fn spawn_verification(
-        &mut self,
-        index: usize,
-        staged: PathBuf,
-        staging: PathBuf,
-        attempt_no: u32,
-        username: String,
-        remote_path: String,
-    ) {
+    fn spawn_verification(&mut self, index: usize, check: QueuedCheck) {
+        let QueuedCheck {
+            attempt_no,
+            staged,
+            staging,
+            username,
+            remote_path,
+            waive_length,
+        } = check;
         let events = self.events.clone();
         let tx = self.inner_tx.clone();
         let Some(album) = self.album.as_mut() else {
@@ -1745,13 +1755,21 @@ impl Session {
             let source_is_mp3 = normalize::source_is_mp3(&staged);
             let spec = VerifySpec {
                 expected_secs: track.meta.expected_secs,
-                tolerance_secs: album.job.options.length_tolerance,
+                // A zero tolerance switches the length check off.
+                tolerance_secs: if waive_length {
+                    0.0
+                } else {
+                    album.job.options.length_tolerance
+                },
                 recording_mbid: track.meta.recording_mbid.clone(),
                 release_group_mbid: album.job.release_group_mbid.clone(),
                 api_key: album.job.options.api_key.clone(),
                 min_score: album.job.options.fingerprint_min_score,
                 min_mp3_bitrate_kbps: (album.job.options.audio_quality.is_mp3() && source_is_mp3)
                     .then_some(300),
+                length_rescue_secs: track.meta.expected_secs.map_or(0.0, |expected| {
+                    matcher::allowed_duration_drift(expected, album.job.options.length_tolerance)
+                }),
             };
             (
                 update,
@@ -1897,7 +1915,39 @@ impl Session {
         {
             // The file may be right for another pressing of the album:
             // check that before giving up on the peer's copy.
-            self.hold_for_pressing(album, index, verifying, normalized_path, result.note);
+            self.hold_for_pressing(
+                album,
+                index,
+                verifying,
+                normalized_path,
+                result.note,
+                result.fingerprint_confirmed,
+            );
+            return;
+        }
+        if !result.accepted && result.length_mismatch && result.fingerprint_confirmed {
+            // The right recording in another edit or master. Other sources
+            // would only be rejected on the same strict length check, so
+            // keep this one rather than downloading them all.
+            let _ = self.events.send(SlskEvent::Log(
+                LogLevel::Info,
+                format!(
+                    "{:02} {}: {}; keeping it",
+                    album.tracks[index].meta.position, album.tracks[index].meta.title, result.note
+                ),
+            ));
+            self.album = Some(album);
+            self.queue_verification(
+                index,
+                QueuedCheck {
+                    attempt_no,
+                    staged: normalized_path,
+                    staging: verifying.staging,
+                    username: verifying.username,
+                    remote_path: verifying.remote_path,
+                    waive_length: true,
+                },
+            );
             return;
         }
 
@@ -2069,6 +2119,7 @@ impl Session {
         verifying: VerifyingAttempt,
         staged: PathBuf,
         reason: String,
+        fingerprint_confirmed: bool,
     ) {
         let events = self.events.clone();
         let job_id = album.job.job_id;
@@ -2090,6 +2141,7 @@ impl Session {
                 username: verifying.username,
                 remote_path: verifying.remote_path,
                 reason,
+                fingerprint_confirmed,
             });
             let _ = events.send(SlskEvent::Track(track.update(job_id)));
         }
@@ -2222,6 +2274,7 @@ impl Session {
                             staging: hold.staging,
                             username: hold.username,
                             remote_path: hold.remote_path,
+                            waive_length: false,
                         },
                     );
                 }
@@ -2229,8 +2282,7 @@ impl Session {
             None => {
                 let _ = events.send(SlskEvent::Log(
                     LogLevel::Warn,
-                    "No other pressing matches the chosen copy's track lengths; trying other sources."
-                        .to_string(),
+                    "No other pressing matches the chosen copy's track lengths.".to_string(),
                 ));
                 self.album = Some(album);
                 for index in held {
@@ -2242,6 +2294,26 @@ impl Session {
                     else {
                         continue;
                     };
+                    if hold.fingerprint_confirmed {
+                        // AcoustID says it is the right recording, just not
+                        // the length MusicBrainz lists for any pressing.
+                        let _ = self.events.send(SlskEvent::Log(
+                            LogLevel::Info,
+                            format!("{}; keeping it", hold.reason),
+                        ));
+                        self.queue_verification(
+                            index,
+                            QueuedCheck {
+                                attempt_no: hold.attempt_no,
+                                staged: hold.staged,
+                                staging: hold.staging,
+                                username: hold.username,
+                                remote_path: hold.remote_path,
+                                waive_length: true,
+                            },
+                        );
+                        continue;
+                    }
                     let _ = fs::remove_dir_all(&hold.staging);
                     self.fail_attempt(index, &hold.reason);
                 }
@@ -3118,6 +3190,9 @@ struct HeldForPressing {
     remote_path: String,
     /// Why it was rejected, used if no pressing fits.
     reason: String,
+    /// AcoustID identified the recording, so the file is kept when no
+    /// pressing fits.
+    fingerprint_confirmed: bool,
 }
 
 /// Whether this remote file is the chosen full-album copy's file for the
@@ -3189,8 +3264,10 @@ fn apply_pressing(album: &mut AlbumState, release: &ReleaseInfo) {
         }
     }
     album.job.release_mbid = release.mbid.clone();
-    if !release.date.trim().is_empty() {
-        album.job.date = release.date.clone();
+    // The DATE tag is when the album first came out, which does not change
+    // with the pressing; only fill it in when the original choice had none.
+    if album.job.date.trim().is_empty() {
+        album.job.date = release.tag_date();
     }
 }
 
@@ -3310,6 +3387,9 @@ struct QueuedCheck {
     staging: PathBuf,
     username: String,
     remote_path: String,
+    /// Skip the length check: AcoustID already confirmed the recording and
+    /// no pressing explains the difference.
+    waive_length: bool,
 }
 
 struct TrackState {
@@ -3487,6 +3567,7 @@ fn write_track_tags(
         album_artist: &job.artist,
         album: &job.album,
         date,
+        genre: &job.genre,
         track: track_number,
         track_total,
         disc: meta.disc,
@@ -4135,9 +4216,11 @@ mod tests {
                 job_id: 1,
                 artist: "Artist".into(),
                 album: "Album".into(),
+                release_type: "Album".into(),
                 date: "2000".into(),
                 release_mbid: "release".into(),
                 release_group_mbid: "group".into(),
+                genre: String::new(),
                 album_dir: PathBuf::from("/tmp/album"),
                 tracks: vec![meta],
                 options: DownloadOptions {
@@ -4562,9 +4645,11 @@ mod tests {
         ReleaseInfo {
             mbid: mbid.into(),
             release_group_mbid: "group".into(),
+            genres: Vec::new(),
             title: "Album".into(),
             artist: "Artist".into(),
             date: "2011-09-26".into(),
+            first_release_date: "1979-11-30".into(),
             country: "XE".into(),
             status: "Official".into(),
             disambiguation: String::new(),
@@ -4620,6 +4705,14 @@ mod tests {
             note: "length 1:46 vs expected 3:00 (±5s)".into(),
             duration_secs: Some(secs),
             length_mismatch: true,
+            fingerprint_confirmed: false,
+        }
+    }
+
+    fn confirmed_length_mismatch(secs: f64) -> VerifyResult {
+        VerifyResult {
+            fingerprint_confirmed: true,
+            ..length_mismatch(secs)
         }
     }
 
@@ -4643,7 +4736,8 @@ mod tests {
 
         let album = session.album.as_ref().unwrap();
         assert_eq!(album.job.release_mbid, "fits");
-        assert_eq!(album.job.date, "2011-09-26");
+        // The tagged date stays the original choice's, not the pressing's.
+        assert_eq!(album.job.date, "2000");
         assert_eq!(album.pressing_switches, 1);
         assert_eq!(album.tracks[1].meta.expected_secs, Some(106.0));
         assert_eq!(album.job.tracks[1].recording_mbid, "fits-rec1");
@@ -4680,6 +4774,52 @@ mod tests {
         assert!(track.pressing_hold.is_none() && track.verifying.is_none());
         assert_eq!(track.status, TrackStatus::Queued);
         assert_eq!(track.candidates[track.next_candidate].username, "pool");
+    }
+
+    #[test]
+    fn a_fingerprint_confirmed_length_mismatch_is_kept_when_no_pressing_fits() {
+        let (mut session, _events, staging) = committed_album_with_long_track();
+        session.album.as_mut().unwrap().pressings = Some(Arc::new(vec![release_with_lengths(
+            "wrong",
+            [180, 120, 180],
+        )]));
+        session.verified(
+            1,
+            1,
+            1,
+            confirmed_length_mismatch(106.2),
+            staging.join("song.flac"),
+            None,
+        );
+        let album = session.album.as_ref().unwrap();
+        assert_eq!(album.job.release_mbid, "release");
+        let track = &album.tracks[1];
+        assert!(track.pressing_hold.is_none());
+        assert_eq!(track.status, TrackStatus::Verifying);
+        let verifying = track.verifying.as_ref().expect("the file is re-checked");
+        assert_eq!(verifying.username, "first");
+        assert_eq!(track.next_candidate, 1, "no other source was tried");
+    }
+
+    #[test]
+    fn a_fingerprint_confirmed_pooled_file_is_kept_without_a_pressing_lookup() {
+        let (mut session, _events, staging) = committed_album_with_long_track();
+        if let Some(verifying) = session.album.as_mut().unwrap().tracks[1].verifying.as_mut() {
+            verifying.username = "pool".into();
+        }
+        session.verified(
+            1,
+            1,
+            1,
+            confirmed_length_mismatch(106.2),
+            staging.join("song.flac"),
+            None,
+        );
+        let album = session.album.as_ref().unwrap();
+        assert!(!album.pressing_search_running);
+        let track = &album.tracks[1];
+        assert_eq!(track.status, TrackStatus::Verifying);
+        assert!(track.verifying.is_some());
     }
 
     #[test]
@@ -4872,6 +5012,7 @@ mod tests {
             staging: PathBuf::from("/nonexistent/staging"),
             username: "peer".into(),
             remote_path: "x.flac".into(),
+            waive_length: false,
         }
     }
 

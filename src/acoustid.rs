@@ -50,6 +50,10 @@ pub struct VerifySpec {
     pub min_score: f64,
     /// Reject lossy sources below this bitrate (used by MP3 320 mode).
     pub min_mp3_bitrate_kbps: Option<u32>,
+    /// A file whose length is off by more than the tolerance but by no more
+    /// than this is still checked against AcoustID; see
+    /// `VerifyResult::fingerprint_confirmed`. Zero turns that off.
+    pub length_rescue_secs: f64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -61,6 +65,10 @@ pub struct VerifyResult {
     /// Rejected only because the length differs from the expected one. The
     /// file may still be right for another pressing of the same album.
     pub length_mismatch: bool,
+    /// With `length_mismatch`: AcoustID positively identified the expected
+    /// recording, so the file is the right track in a slightly different
+    /// edit or master and can be kept if no pressing explains the length.
+    pub fingerprint_confirmed: bool,
 }
 
 impl VerifyResult {
@@ -617,6 +625,18 @@ fn verify_with_duration(
                 spec.tolerance_secs
             ));
             result.length_mismatch = true;
+            if diff <= spec.length_rescue_secs
+                && !spec.recording_mbid.is_empty()
+                && !spec.api_key.trim().is_empty()
+                && let Ok(verdict) = fingerprint_verdict(path, spec, on_phase, duration)
+                && matches!(
+                    verdict,
+                    FingerprintVerdict::Match(_) | FingerprintVerdict::MatchReleaseGroup(..)
+                )
+            {
+                result.fingerprint_confirmed = true;
+                result.note.push_str(" · AcoustID confirms the recording");
+            }
             return result;
         }
     }
@@ -656,18 +676,47 @@ fn verify_with_duration(
         return VerifyResult::accept(format!("duration {duration_note} · fingerprint off"));
     }
 
+    let verdict = match fingerprint_verdict(path, spec, on_phase, duration) {
+        Ok(verdict) => verdict,
+        Err(result) => return result,
+    };
+    match verdict {
+        FingerprintVerdict::Match(score) => VerifyResult::accept(format!(
+            "duration {duration_note} · AcoustID match {score:.2}"
+        )),
+        FingerprintVerdict::MatchReleaseGroup(score, label) => VerifyResult::accept(format!(
+            "duration {duration_note} · AcoustID match {score:.2} (alternate pressing {label})"
+        )),
+        FingerprintVerdict::Unknown(detail) => {
+            VerifyResult::accept(format!("duration {duration_note} · {detail}"))
+        }
+        FingerprintVerdict::Mismatch(score, label) => VerifyResult::reject(format!(
+            "AcoustID top hit {label} {score:.2} is a different recording"
+        )),
+    }
+}
+
+/// Fingerprint a file and ask AcoustID whether it is the expected recording.
+/// `Err` carries the result to return when no verdict could be reached.
+fn fingerprint_verdict(
+    path: &Path,
+    spec: &VerifySpec,
+    on_phase: &dyn Fn(&str),
+    duration: f64,
+) -> Result<FingerprintVerdict, VerifyResult> {
+    let duration_note = crate::util::fmt_duration(duration);
     on_phase("computing Chromaprint fingerprint…");
     let fingerprint = match compute_fingerprint(path) {
         Ok(fingerprint) => fingerprint,
         Err(FingerprintFailure::Timeout) => {
-            return VerifyResult::accept(format!(
+            return Err(VerifyResult::accept(format!(
                 "duration {duration_note} · fingerprint timed out — kept on duration"
-            ));
+            )));
         }
         Err(FingerprintFailure::Other(err)) => {
-            return VerifyResult::reject(format!(
+            return Err(VerifyResult::reject(format!(
                 "could not decode the file for fingerprinting ({err})"
-            ));
+            )));
         }
     };
 
@@ -675,9 +724,9 @@ fn verify_with_duration(
     let clusters = match acoustid_lookup(&fingerprint, duration, &spec.api_key) {
         Ok(clusters) => clusters,
         Err(err) => {
-            return VerifyResult::accept(format!(
+            return Err(VerifyResult::accept(format!(
                 "duration {duration_note} · AcoustID unavailable ({err})"
-            ));
+            )));
         }
     };
 
@@ -695,26 +744,13 @@ fn verify_with_duration(
         expected_known = mbid_known(&spec.recording_mbid, &spec.api_key);
     }
 
-    match evaluate_lookup(
+    Ok(evaluate_lookup(
         &clusters,
         &spec.recording_mbid,
         &spec.release_group_mbid,
         spec.min_score,
         expected_known,
-    ) {
-        FingerprintVerdict::Match(score) => VerifyResult::accept(format!(
-            "duration {duration_note} · AcoustID match {score:.2}"
-        )),
-        FingerprintVerdict::MatchReleaseGroup(score, label) => VerifyResult::accept(format!(
-            "duration {duration_note} · AcoustID match {score:.2} (alternate pressing {label})"
-        )),
-        FingerprintVerdict::Unknown(detail) => {
-            VerifyResult::accept(format!("duration {duration_note} · {detail}"))
-        }
-        FingerprintVerdict::Mismatch(score, label) => VerifyResult::reject(format!(
-            "AcoustID top hit {label} {score:.2} is a different recording"
-        )),
-    }
+    ))
 }
 
 #[cfg(test)]
@@ -925,5 +961,32 @@ mod tests {
         assert_eq!(compute_fingerprint(&path).unwrap(), fingerprint);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_length_mismatch_is_only_confirmed_by_a_fingerprint_match() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/silence.flac");
+        let duration = audio::duration_secs(&path).unwrap();
+        let spec = VerifySpec {
+            expected_secs: Some(duration + 10.0),
+            tolerance_secs: 5.0,
+            recording_mbid: "recording".into(),
+            release_group_mbid: String::new(),
+            // No key: nothing can confirm the recording, and no request is made.
+            api_key: String::new(),
+            min_score: 0.8,
+            min_mp3_bitrate_kbps: None,
+            length_rescue_secs: 15.0,
+        };
+        let result = verify_file(&path, &spec, &|_| {});
+        assert!(!result.accepted && result.length_mismatch);
+        assert!(!result.fingerprint_confirmed);
+
+        // A zero tolerance switches the length check off (a waived retry).
+        let waived = VerifySpec {
+            tolerance_secs: 0.0,
+            ..spec
+        };
+        assert!(verify_file(&path, &waived, &|_| {}).accepted);
     }
 }
